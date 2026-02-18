@@ -1,0 +1,64 @@
+{
+  "manifest_version": 3,
+  "name": "Job Description Scraper",
+  "version": "1.0.0",
+  "description": "Scrape job descriptions from LinkedIn, Indeed, and Glassdoor and save to Firestore",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "job-scraper@extension",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": ["activeTab", "storage", "scripting", "tabs"],
+  "host_permissions": [
+    "*://*.linkedin.com/*",
+    "*://*.indeed.com/*",
+    "*://*.indeed.ca/*",
+    "*://*.indeed.co.uk/*",
+    "*://*.glassdoor.com/*",
+    "*://*.glassdoor.ca/*",
+    "*://*.glassdoor.co.uk/*",
+    "*://*.glassdoor.co.in/*",
+    "https://firestore.googleapis.com/*"
+  ],
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.linkedin.com/*"],
+      "js": ["content-scripts/linkedin.js"]
+    },
+    {
+      "matches": [
+        "*://*.indeed.com/*",
+        "*://*.indeed.ca/*",
+        "*://*.indeed.co.uk/*"
+      ],
+      "js": ["content-scripts/indeed.js"]
+    },
+    {
+      "matches": [
+        "*://*.glassdoor.com/*",
+        "*://*.glassdoor.ca/*",
+        "*://*.glassdoor.co.uk/*",
+        "*://*.glassdoor.co.in/*"
+      ],
+      "js": ["content-scripts/glassdoor.js"]
+    }
+  ],
+  "options_page": "options/options.html",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

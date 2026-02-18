@@ -1,24 +1,15 @@
-import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.3.0/firebase-app.js';
-import {
-  getFirestore,
-  collection,
-  query,
-  where,
-  getDocs,
-  updateDoc,
-  doc,
-} from 'https://www.gstatic.com/firebasejs/11.3.0/firebase-firestore.js';
+// Firefox background service worker
+// Uses Firestore REST API directly — no Firebase SDK required.
 
-let app = null;
-let db = null;
+let firebaseConfig = null;
 
-// Local lookup cache: jobKey -> docId, titleCompany -> docId
-// Avoids fetching all docs on every scrape
-let lookupCache = null;
 const CACHE_TTL = 10 * 60 * 1000; // 10 minutes
-let cacheTimestamp = 0;
+const CACHE_KEY = 'jobLookupCache';
+
+// --- Firebase config ---
 
 async function getFirebaseConfig() {
+  if (firebaseConfig) return firebaseConfig;
   return new Promise((resolve, reject) => {
     chrome.storage.sync.get('firebaseConfig', (result) => {
       if (chrome.runtime.lastError) {
@@ -29,18 +20,17 @@ async function getFirebaseConfig() {
         reject(new Error('Firebase config not set. Please configure it in extension options.'));
         return;
       }
-      resolve(result.firebaseConfig);
+      firebaseConfig = result.firebaseConfig;
+      resolve(firebaseConfig);
     });
   });
 }
 
-async function initFirebase() {
-  if (db) return db;
-  const config = await getFirebaseConfig();
-  app = initializeApp(config);
-  db = getFirestore(app, 'gmail-job-ads');
-  return db;
+function getBaseUrl(config) {
+  return `https://firestore.googleapis.com/v1/projects/${config.projectId}/databases/gmail-job-ads/documents`;
 }
+
+// --- Job ID extraction ---
 
 function extractJobId(url) {
   try {
@@ -54,47 +44,90 @@ function extractJobId(url) {
       return u.searchParams.get('currentJobId') || null;
     }
     if (u.hostname.includes('glassdoor.')) {
-      // Try JL ID in path (e.g. ...JL1234567890.htm)
       const jlMatch = url.match(/JL(\d+)/i);
       if (jlMatch) return jlMatch[1];
-      // Try jobListingId param
       return u.searchParams.get('jobListingId') || null;
     }
   } catch { /* ignore */ }
   return null;
 }
 
-/**
- * Build a lightweight lookup cache: extractedJobId -> Firestore docId.
- * Cached in memory for 10 minutes.
- */
-async function buildLookupCache(firestore) {
-  if (lookupCache && (Date.now() - cacheTimestamp) < CACHE_TTL) {
-    return lookupCache;
-  }
+// --- Lookup cache (persisted to storage.local across restarts) ---
 
-  const jobsRef = collection(firestore, 'jobs');
-  const snapshot = await getDocs(query(jobsRef));
-
-  const byJobKey = new Map(); // extractedJobId -> docId
-
-  for (const d of snapshot.docs) {
-    const url = d.data().url || '';
-    const jobId = extractJobId(url);
-    if (jobId) byJobKey.set(jobId, d.id);
-  }
-
-  lookupCache = { byJobKey };
-  cacheTimestamp = Date.now();
-  return lookupCache;
+function loadCache() {
+  return new Promise((resolve) => {
+    chrome.storage.local.get(CACHE_KEY, (result) => {
+      const cached = result[CACHE_KEY];
+      if (cached && (Date.now() - cached.timestamp) < CACHE_TTL) {
+        resolve(cached.byJobKey);
+      } else {
+        resolve(null);
+      }
+    });
+  });
 }
 
-async function findJobDocId(firestore, url) {
+function saveCache(byJobKey) {
+  chrome.storage.local.set({ [CACHE_KEY]: { byJobKey, timestamp: Date.now() } });
+}
+
+/**
+ * Fetch all job URLs via REST API (only the `url` field) and build jobId -> docId map.
+ * Uses field mask to minimize data transfer.
+ */
+async function buildLookupCache(config) {
+  const existing = await loadCache();
+  if (existing) return existing;
+
+  const baseUrl = getBaseUrl(config);
+  const byJobKey = {};
+  let pageToken = null;
+
+  do {
+    const url = `${baseUrl}/jobs?key=${config.apiKey}&pageSize=300&mask.fieldPaths=url${pageToken ? `&pageToken=${pageToken}` : ''}`;
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`Firestore list failed: ${resp.status}`);
+    const json = await resp.json();
+
+    for (const document of (json.documents || [])) {
+      const docUrl = document.fields?.url?.stringValue || '';
+      const jobId = extractJobId(docUrl);
+      if (jobId) {
+        const docId = document.name.split('/').pop();
+        byJobKey[jobId] = docId;
+      }
+    }
+
+    pageToken = json.nextPageToken || null;
+  } while (pageToken);
+
+  saveCache(byJobKey);
+  return byJobKey;
+}
+
+async function findJobDocId(config, url) {
   const jobId = extractJobId(url);
   if (!jobId) return null;
+  const cache = await buildLookupCache(config);
+  return cache[jobId] || null;
+}
 
-  const cache = await buildLookupCache(firestore);
-  return cache.byJobKey.get(jobId) || null;
+async function updateJobDescription(config, docId, description) {
+  const baseUrl = getBaseUrl(config);
+  const resp = await fetch(
+    `${baseUrl}/jobs/${docId}?updateMask.fieldPaths=description&key=${config.apiKey}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fields: { description: { stringValue: description } },
+      }),
+    }
+  );
+  if (!resp.ok) {
+    const err = await resp.json();
+    throw new Error(err.error?.message || 'Firestore update failed');
+  }
 }
 
 // --- Status helpers ---
@@ -123,49 +156,37 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     sendResponse({ started: true });
     return false;
   }
-
   if (message.type === 'SAVE_DESCRIPTION') {
     handleSaveDescription(message.data);
     sendResponse({ started: true });
     return false;
   }
-
   if (message.type === 'AUTO_SAVE_DESCRIPTION') {
-    // Silent auto-save — no badge/status updates, just save if job exists
     handleAutoSave(message.data);
     sendResponse({ started: true });
     return false;
   }
-
   return false;
 });
 
 function getContentScript(url) {
   if (/linkedin\.com\/(jobs|job)\b/i.test(url)) return 'content-scripts/linkedin.js';
-  if (/indeed\.com/i.test(url)) return 'content-scripts/indeed.js';
+  if (/indeed\./i.test(url)) return 'content-scripts/indeed.js';
   if (/glassdoor\./i.test(url)) return 'content-scripts/glassdoor.js';
   return null;
 }
 
 async function handleScrapeAndSave(tabId) {
   setStatus('Extracting job description...', 'info');
-
   try {
-    // Get tab URL to determine which content script to inject
     const tab = await chrome.tabs.get(tabId);
     const script = getContentScript(tab.url || '');
-
     if (!script) {
       setStatus('Not a supported job page', 'error');
       return;
     }
 
-    // Inject content script to ensure it's loaded (idempotent — listeners just re-register)
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: [script],
-    });
-
+    await chrome.scripting.executeScript({ target: { tabId }, files: [script] });
     const response = await chrome.tabs.sendMessage(tabId, { type: 'SCRAPE_JOB' });
 
     if (!response?.success) {
@@ -182,24 +203,23 @@ async function handleScrapeAndSave(tabId) {
 
 async function handleSaveDescription(data) {
   try {
-    const firestore = await initFirebase();
-    const { url, description, title, company } = data;
+    const config = await getFirebaseConfig();
+    const { url, description, title } = data;
 
     if (!description) {
-      setStatus(`No description to save. Scraped title: "${title || 'none'}", content length: ${description?.length || 0}`, 'error');
+      setStatus(`No description to save`, 'error');
       return;
     }
 
     const scrapedJobId = extractJobId(url);
-    const docId = await findJobDocId(firestore, url);
+    const docId = await findJobDocId(config, url);
 
     if (!docId) {
       setStatus(`No matching job found. Job ID: "${scrapedJobId || 'none'}", Title: "${title || 'unknown'}"`, 'error');
       return;
     }
 
-    await updateDoc(doc(firestore, 'jobs', docId), { description });
-
+    await updateJobDescription(config, docId, description);
     setStatus(`Saved description for "${title || 'job'}"`, 'success');
   } catch (err) {
     setStatus(`Error: ${err.message}`, 'error');
@@ -208,20 +228,20 @@ async function handleSaveDescription(data) {
 
 async function handleAutoSave(data) {
   try {
-    const firestore = await initFirebase();
-    const { url, description, title, company } = data;
+    const config = await getFirebaseConfig();
+    const { url, description, title } = data;
     if (!description) return;
 
     const scrapedJobId = extractJobId(url);
     console.log(`[Job Scraper] Auto-save: URL="${url}", extracted ID="${scrapedJobId}", title="${title}"`);
 
-    const docId = await findJobDocId(firestore, url);
+    const docId = await findJobDocId(config, url);
     if (!docId) {
-      console.log(`[Job Scraper] No match found for job ID "${scrapedJobId}". Cache has ${lookupCache?.byJobKey?.size || 0} entries.`);
+      console.log(`[Job Scraper] No match found for job ID "${scrapedJobId}"`);
       return;
     }
 
-    await updateDoc(doc(firestore, 'jobs', docId), { description });
+    await updateJobDescription(config, docId, description);
     console.log(`[Job Scraper] Auto-saved description for "${title || 'job'}"`);
   } catch (err) {
     console.warn('[Job Scraper] Auto-save failed:', err.message);
